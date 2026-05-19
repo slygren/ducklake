@@ -5,10 +5,14 @@
 #include "storage/ducklake_table_entry.hpp"
 #include "storage/ducklake_insert.hpp"
 #include "duckdb/common/constants.hpp"
+#include "duckdb/common/hive_partitioning.hpp"
+#include "duckdb/common/vector/list_vector.hpp"
+#include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "storage/ducklake_geo_stats.hpp"
+#include <unordered_set>
 
 namespace duckdb {
 
@@ -106,6 +110,7 @@ struct HivePartition {
 	FieldIndex field_index;
 	LogicalType field_type;
 	Value hive_value;
+	DuckLakeTransformType transform_type;
 };
 
 struct ParquetFileMetadata {
@@ -126,15 +131,16 @@ struct ParquetFileMetadata {
 
 struct DuckLakeFileProcessor {
 public:
-	DuckLakeFileProcessor(DuckLakeTransaction &transaction, const DuckLakeAddDataFilesData &bind_data)
-	    : transaction(transaction), table(bind_data.table), allow_missing(bind_data.allow_missing),
+	DuckLakeFileProcessor(DuckLakeTransaction &transaction, ClientContext &context,
+	                      const DuckLakeAddDataFilesData &bind_data)
+	    : transaction(transaction), context(context), table(bind_data.table), allow_missing(bind_data.allow_missing),
 	      ignore_extra_columns(bind_data.ignore_extra_columns), hive_partitioning(bind_data.hive_partitioning) {
 	}
 
 	vector<DuckLakeDataFile> AddFiles(const vector<string> &globs);
 
 private:
-	void ReadParquetFullMetadata(const string &glob);
+	void ReadParquetFullMetadata(const string &glob, vector<DuckLakeDataFile> &result);
 	DuckLakeDataFile AddFileToTable(ParquetFileMetadata &file);
 	unique_ptr<DuckLakeNameMapEntry> MapColumn(ParquetFileMetadata &file_metadata, ParquetColumn &column,
 	                                           const DuckLakeFieldId &field_id, string prefix);
@@ -152,24 +158,25 @@ private:
 
 private:
 	DuckLakeTransaction &transaction;
+	ClientContext &context;
 	DuckLakeTableEntry &table;
 	bool allow_missing;
 	bool ignore_extra_columns;
 	map<string, string> hive_partitions;
 	HivePartitioningType hive_partitioning;
-	unordered_map<string, unique_ptr<ParquetFileMetadata>> parquet_files;
+	unordered_set<string> processed_files;
 };
 
-void DuckLakeFileProcessor::ReadParquetFullMetadata(const string &glob) {
-	auto result = transaction.Query(StringUtil::Format(R"(
-SELECT 
-    list_transform(parquet_file_metadata, x -> struct_pack(
+void DuckLakeFileProcessor::ReadParquetFullMetadata(const string &glob, vector<DuckLakeDataFile> &written_files) {
+	auto result = transaction.ExecuteRaw(StringUtil::Format(R"(
+SELECT
+    list_transform(parquet_file_metadata, lambda x: struct_pack(
         file_name := x.file_name,
         num_rows := x.num_rows,
         file_size_bytes := x.file_size_bytes,
         footer_size := x.footer_size
     )) AS parquet_file_metadata,
-    list_transform(parquet_metadata, x -> struct_pack(
+    list_transform(parquet_metadata, lambda x: struct_pack(
         column_id := x.column_id,
         stats_min := COALESCE(x.stats_min, x.stats_min_value),
         stats_max := COALESCE(x.stats_max, x.stats_max_value),
@@ -179,7 +186,7 @@ SELECT
         geo_bbox := x.geo_bbox,
         geo_types := x.geo_types
     )) AS parquet_metadata,
-    list_transform(parquet_schema, x -> struct_pack(
+    list_transform(parquet_schema, lambda x: struct_pack(
         "name" := x."name",
         "type" := x."type",
         num_children := x.num_children,
@@ -191,7 +198,7 @@ SELECT
     )) AS parquet_schema
 FROM parquet_full_metadata(%s)
 )",
-	                                                   SQLString(glob)));
+	                                                        SQLString(glob)));
 	if (result->HasError()) {
 		result->GetErrorObject().Throw("Failed to add data files to DuckLake: ");
 	}
@@ -228,24 +235,25 @@ FROM parquet_full_metadata(%s)
 		idx_t struct_idx = file_metadata_offset;
 
 		auto filename =
-		    FlatVector::GetData<string_t>(*struct_children[0])[struct_idx].GetString(); // struct field: file_name
+		    FlatVector::GetData<string_t>(struct_children[0])[struct_idx].GetString(); // struct field: file_name
+
+		// Normalize path separators for consistent deduplication across platforms (Windows uses backslashes)
+		auto normalized_filename = StringUtil::Replace(filename, "\\", "/");
 
 		// Check if we've already processed this file (can happen with overlapping globs)
-		auto &file_metadata_ptr = parquet_files[filename];
-		if (file_metadata_ptr) {
+		if (processed_files.count(normalized_filename)) {
 			// File already processed in a previous glob, skip
 			continue;
 		}
+		processed_files.insert(normalized_filename);
 
-		// Initialize new file metadata entry
-		file_metadata_ptr = make_uniq<ParquetFileMetadata>();
-		auto &file = *file_metadata_ptr;
-		file.filename = filename;
+		ParquetFileMetadata file;
+		file.filename = std::move(filename);
 
-		file.row_count = FlatVector::GetData<int64_t>(*struct_children[1])[struct_idx]; // struct field: num_rows
+		file.row_count = FlatVector::GetData<int64_t>(struct_children[1])[struct_idx]; // struct field: num_rows
 		file.file_size_bytes =
-		    FlatVector::GetData<uint64_t>(*struct_children[2])[struct_idx]; // struct field: file_size_bytes
-		file.footer_size = FlatVector::GetData<uint64_t>(*struct_children[3])[struct_idx]; // struct field: footer_size
+		    FlatVector::GetData<uint64_t>(struct_children[2])[struct_idx]; // struct field: file_size_bytes
+		file.footer_size = FlatVector::GetData<uint64_t>(struct_children[3])[struct_idx]; // struct field: footer_size
 
 		bool saw_root = false;
 		vector<idx_t> child_counts;
@@ -256,14 +264,14 @@ FROM parquet_full_metadata(%s)
 		auto &schema_struct_children = StructVector::GetEntries(parquet_schema_list_entries);
 
 		// Extract child vectors
-		auto &name_vec = *schema_struct_children[0];
-		auto &type_vec = *schema_struct_children[1];
-		auto &num_children_vec = *schema_struct_children[2];
-		auto &converted_type_vec = *schema_struct_children[3];
-		auto &scale_vec = *schema_struct_children[4];
-		auto &precision_vec = *schema_struct_children[5];
-		auto &field_id_vec = *schema_struct_children[6];
-		auto &logical_type_vec = *schema_struct_children[7];
+		auto &name_vec = schema_struct_children[0];
+		auto &type_vec = schema_struct_children[1];
+		auto &num_children_vec = schema_struct_children[2];
+		auto &converted_type_vec = schema_struct_children[3];
+		auto &scale_vec = schema_struct_children[4];
+		auto &precision_vec = schema_struct_children[5];
+		auto &field_id_vec = schema_struct_children[6];
+		auto &logical_type_vec = schema_struct_children[7];
 
 		// Get data pointers
 		auto name_data = FlatVector::GetData<string_t>(name_vec);
@@ -357,14 +365,14 @@ FROM parquet_full_metadata(%s)
 		DetermineMapping(file);
 
 		auto &metadata_struct_children = StructVector::GetEntries(parquet_metadata_list_entries);
-		auto &column_id_vec = *metadata_struct_children[0];
-		auto &stats_min_vec = *metadata_struct_children[1];
-		auto &stats_max_vec = *metadata_struct_children[2];
-		auto &stats_null_count_vec = *metadata_struct_children[3];
-		auto &stats_num_values_vec = *metadata_struct_children[4];
-		auto &total_compressed_size_vec = *metadata_struct_children[5];
-		auto &geo_bbox_vec = *metadata_struct_children[6];
-		auto &geo_types_vec = *metadata_struct_children[7];
+		auto &column_id_vec = metadata_struct_children[0];
+		auto &stats_min_vec = metadata_struct_children[1];
+		auto &stats_max_vec = metadata_struct_children[2];
+		auto &stats_null_count_vec = metadata_struct_children[3];
+		auto &stats_num_values_vec = metadata_struct_children[4];
+		auto &total_compressed_size_vec = metadata_struct_children[5];
+		auto &geo_bbox_vec = metadata_struct_children[6];
+		auto &geo_types_vec = metadata_struct_children[7];
 
 		auto column_id_data = FlatVector::GetData<int64_t>(column_id_vec);
 		auto stats_min_data = FlatVector::GetData<string_t>(stats_min_vec);
@@ -436,23 +444,23 @@ FROM parquet_full_metadata(%s)
 			if (geo_bbox_validity.RowIsValid(metadata_idx) && stats.extra_stats) {
 				// Access geo_bbox struct fields directly
 				auto &bbox_struct_children = StructVector::GetEntries(geo_bbox_vec);
-				auto bbox_xmin_data = FlatVector::GetData<double>(*bbox_struct_children[0]);
-				auto bbox_xmax_data = FlatVector::GetData<double>(*bbox_struct_children[1]);
-				auto bbox_ymin_data = FlatVector::GetData<double>(*bbox_struct_children[2]);
-				auto bbox_ymax_data = FlatVector::GetData<double>(*bbox_struct_children[3]);
-				auto bbox_zmin_data = FlatVector::GetData<double>(*bbox_struct_children[4]);
-				auto bbox_zmax_data = FlatVector::GetData<double>(*bbox_struct_children[5]);
-				auto bbox_mmin_data = FlatVector::GetData<double>(*bbox_struct_children[6]);
-				auto bbox_mmax_data = FlatVector::GetData<double>(*bbox_struct_children[7]);
+				auto bbox_xmin_data = FlatVector::GetData<double>(bbox_struct_children[0]);
+				auto bbox_xmax_data = FlatVector::GetData<double>(bbox_struct_children[1]);
+				auto bbox_ymin_data = FlatVector::GetData<double>(bbox_struct_children[2]);
+				auto bbox_ymax_data = FlatVector::GetData<double>(bbox_struct_children[3]);
+				auto bbox_zmin_data = FlatVector::GetData<double>(bbox_struct_children[4]);
+				auto bbox_zmax_data = FlatVector::GetData<double>(bbox_struct_children[5]);
+				auto bbox_mmin_data = FlatVector::GetData<double>(bbox_struct_children[6]);
+				auto bbox_mmax_data = FlatVector::GetData<double>(bbox_struct_children[7]);
 
-				auto &bbox_xmin_validity = FlatVector::Validity(*bbox_struct_children[0]);
-				auto &bbox_xmax_validity = FlatVector::Validity(*bbox_struct_children[1]);
-				auto &bbox_ymin_validity = FlatVector::Validity(*bbox_struct_children[2]);
-				auto &bbox_ymax_validity = FlatVector::Validity(*bbox_struct_children[3]);
-				auto &bbox_zmin_validity = FlatVector::Validity(*bbox_struct_children[4]);
-				auto &bbox_zmax_validity = FlatVector::Validity(*bbox_struct_children[5]);
-				auto &bbox_mmin_validity = FlatVector::Validity(*bbox_struct_children[6]);
-				auto &bbox_mmax_validity = FlatVector::Validity(*bbox_struct_children[7]);
+				auto &bbox_xmin_validity = FlatVector::Validity(bbox_struct_children[0]);
+				auto &bbox_xmax_validity = FlatVector::Validity(bbox_struct_children[1]);
+				auto &bbox_ymin_validity = FlatVector::Validity(bbox_struct_children[2]);
+				auto &bbox_ymax_validity = FlatVector::Validity(bbox_struct_children[3]);
+				auto &bbox_zmin_validity = FlatVector::Validity(bbox_struct_children[4]);
+				auto &bbox_zmax_validity = FlatVector::Validity(bbox_struct_children[5]);
+				auto &bbox_mmin_validity = FlatVector::Validity(bbox_struct_children[6]);
+				auto &bbox_mmax_validity = FlatVector::Validity(bbox_struct_children[7]);
 				auto &geo_stats = stats.extra_stats->Cast<DuckLakeColumnGeoStats>();
 				if (bbox_xmin_validity.RowIsValid(metadata_idx))
 					geo_stats.xmin = bbox_xmin_data[metadata_idx];
@@ -482,6 +490,11 @@ FROM parquet_full_metadata(%s)
 			}
 
 			column.column_stats.push_back(std::move(stats));
+		}
+		auto data_file = AddFileToTable(file);
+		data_file.created_by_ducklake = false;
+		if (data_file.row_count > 0) {
+			written_files.push_back(std::move(data_file));
 		}
 	}
 }
@@ -913,7 +926,8 @@ unique_ptr<DuckLakeNameMapEntry> DuckLakeFileProcessor::MapHiveColumn(ParquetFil
 	}
 
 	// Store the hive partition information for later statistics processing
-	file_metadata.hive_partition_values.emplace_back(HivePartition {target_field_id, field_id.Type(), hive_value});
+	file_metadata.hive_partition_values.emplace_back(
+	    HivePartition {target_field_id, field_id.Type(), hive_value, DuckLakeTransformType::IDENTITY});
 
 	// return the map - the name is empty on purpose to signal this comes from a partition
 	auto result = make_uniq<DuckLakeNameMapEntry>();
@@ -1046,14 +1060,29 @@ void DuckLakeFileProcessor::MapColumnStats(ParquetFileMetadata &file_metadata, D
 
 	// Process statistics for hive partition columns
 	for (auto &entry : file_metadata.hive_partition_values) {
+		if (entry.transform_type == DuckLakeTransformType::BUCKET) {
+			// Bucket partitioning uses the result of the hash for the folder names, so we can't get statistics from it
+			continue;
+		}
+
 		auto field_index = entry.field_index;
 		auto &field_type = entry.field_type;
 		auto &hive_value = entry.hive_value;
 
 		DuckLakeColumnStats column_stats(field_type);
-		column_stats.min = column_stats.max = hive_value.ToString();
-		column_stats.has_min = column_stats.has_max = true;
+		// num_values and null_count both needed to write count
+		// metadata in DuckLakeColumnStatsInfo::FromColumnStats
+		column_stats.has_num_values = true;
+		column_stats.num_values = file_metadata.row_count.GetIndex();
 		column_stats.has_null_count = true;
+		if (!hive_value.IsNull()) {
+			column_stats.min = column_stats.max = hive_value.ToString();
+			column_stats.has_min = column_stats.has_max = true;
+		} else {
+			// All rows in this file have NULL for this partition column
+			column_stats.null_count = file_metadata.row_count.GetIndex();
+			column_stats.any_valid = false;
+		};
 
 		result.column_stats.emplace(field_index, std::move(column_stats));
 	}
@@ -1083,7 +1112,9 @@ DuckLakeFileProcessor::MapColumns(ParquetFileMetadata &file_metadata,
 		}
 		auto hive_entry = hive_partitions.find(col->name);
 		if (hive_entry != hive_partitions.end()) {
-			column_maps.push_back(MapHiveColumn(file_metadata, entry->second.get(), Value(hive_entry->second)));
+			auto hive_value =
+			    HivePartitioning::GetValue(context, col->name, hive_entry->second, entry->second.get().Type());
+			column_maps.push_back(MapHiveColumn(file_metadata, entry->second.get(), hive_value));
 			field_id_map.erase(entry);
 			continue;
 		}
@@ -1096,7 +1127,8 @@ DuckLakeFileProcessor::MapColumns(ParquetFileMetadata &file_metadata,
 		auto hive_entry = hive_partitions.find(field_id.Name());
 		if (hive_entry != hive_partitions.end()) {
 			// the column exists in the hive partitions - check if the type matches
-			column_maps.push_back(MapHiveColumn(file_metadata, field_id, Value(hive_entry->second)));
+			auto hive_value = HivePartitioning::GetValue(context, field_id.Name(), hive_entry->second, field_id.Type());
+			column_maps.push_back(MapHiveColumn(file_metadata, field_id, hive_value));
 			continue;
 		}
 		// column does not exist - check if we are ignoring missing columns
@@ -1139,9 +1171,14 @@ void DuckLakeFileProcessor::MapPartitionColumns(ParquetFileMetadata &file) {
 			// key not found in the file path
 			continue;
 		}
-
+		// Get the correct type for the partition key based on the transform
+		// For YEAR/MONTH/DAY/HOUR transforms, the type is BIGINT, not the source column type
+		auto partition_key_type =
+		    DuckLakePartitionUtils::GetPartitionKeyType(partition_field.transform.type, field_id->Type());
+		auto hive_value =
+		    HivePartitioning::GetValue(context, partition_key_name, hive_entry->second, partition_key_type);
 		file.hive_partition_values.emplace_back(
-		    HivePartition {partition_field.field_id, field_id->Type(), Value(hive_entry->second)});
+		    HivePartition {partition_field.field_id, partition_key_type, hive_value, partition_field.transform.type});
 	}
 }
 
@@ -1200,8 +1237,8 @@ DuckLakeDataFile DuckLakeFileProcessor::AddFileToTable(ParquetFileMetadata &file
 			field_partition_key_map[partition_fields.field_id.index] = partition_fields.partition_key_index;
 		}
 		for (auto &hive_partition : file.hive_partition_values) {
-			result.partition_values.push_back({field_partition_key_map[hive_partition.field_index.index],
-			                                   hive_partition.hive_value.GetValue<string>()});
+			result.partition_values.push_back(
+			    {field_partition_key_map[hive_partition.field_index.index], hive_partition.hive_value});
 		}
 		result.partition_id = partition_data->partition_id;
 	}
@@ -1209,23 +1246,11 @@ DuckLakeDataFile DuckLakeFileProcessor::AddFileToTable(ParquetFileMetadata &file
 }
 
 vector<DuckLakeDataFile> DuckLakeFileProcessor::AddFiles(const vector<string> &globs) {
-	// fetch the metadata, stats and columns from the various files
-	for (auto &glob : globs) {
-		ReadParquetFullMetadata(glob);
-	}
-
-	// now we have obtained a list of files to add together with the relevant information (statistics, file size, ...)
-	// we need to create a mapping from the columns in the file to the columns in the table
+	// Process files directly to DuckLakeDataFile format to minimize peak memory usage
+	// Each file's intermediate metadata is discarded immediately after processing
 	vector<DuckLakeDataFile> written_files;
-	for (auto &entry : parquet_files) {
-		auto file = AddFileToTable(*entry.second);
-		// File being called by 'add files' is not created by ducklake
-		file.created_by_ducklake = false;
-		if (file.row_count == 0) {
-			// skip adding empty files
-			continue;
-		}
-		written_files.push_back(std::move(file));
+	for (auto &glob : globs) {
+		ReadParquetFullMetadata(glob, written_files);
 	}
 	return written_files;
 }
@@ -1238,7 +1263,7 @@ static void DuckLakeAddDataFilesExecute(ClientContext &context, TableFunctionInp
 	if (state.finished) {
 		return;
 	}
-	DuckLakeFileProcessor processor(transaction, bind_data);
+	DuckLakeFileProcessor processor(transaction, context, bind_data);
 	auto files_to_add = processor.AddFiles(bind_data.globs);
 	// add the files
 	transaction.AppendFiles(bind_data.table.GetTableId(), std::move(files_to_add));

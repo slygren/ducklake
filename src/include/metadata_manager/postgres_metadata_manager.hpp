@@ -22,8 +22,16 @@ public:
 
 	bool TypeIsNativelySupported(const LogicalType &type) override;
 	bool SupportsInlining(const LogicalType &type) override;
+	bool SupportsAppender() const override {
+		return false;
+	}
+	idx_t MaxIdentifierLength() const override {
+		return 63;
+	}
 
 	string GetColumnTypeInternal(const LogicalType &type) override;
+	shared_ptr<DuckLakeInlinedData> TransformInlinedData(QueryResult &result,
+	                                                     const vector<LogicalType> &expected_types) override;
 
 	unique_ptr<QueryResult> Execute(DuckLakeSnapshot snapshot, string &query) override;
 
@@ -31,6 +39,7 @@ public:
 
 protected:
 	string GetLatestSnapshotQuery() const override;
+	string GenerateFileColumnStatsCTEBody(const CTERequirement &req, TableIndex table_id) override;
 
 private:
 	unique_ptr<QueryResult> ExecuteQuery(DuckLakeSnapshot snapshot, string &query, string command);

@@ -142,7 +142,7 @@ struct DuckLakeVariantStatsInfo {
 
 struct DuckLakeFilePartitionInfo {
 	idx_t partition_column_idx;
-	string partition_value;
+	Value partition_value;
 };
 
 struct DuckLakeFileInfo {
@@ -158,7 +158,7 @@ struct DuckLakeFileInfo {
 	optional_idx max_partial_file_snapshot;
 	string encryption_key;
 	MappingIndex mapping_id;
-	vector<DuckLakeColumnStatsInfo> column_stats;
+	map<FieldIndex, DuckLakeColumnStats> column_stats;
 	vector<DuckLakeFilePartitionInfo> partition_values;
 };
 
@@ -186,6 +186,7 @@ struct DuckLakeDeleteFileInfo {
 	TableIndex table_id;
 	DataFileIndex data_file_id;
 	string path;
+	DeleteFileFormat format = DeleteFileFormat::PARQUET;
 	idx_t delete_count;
 	idx_t file_size_bytes;
 	idx_t footer_size;
@@ -351,6 +352,7 @@ struct DuckLakeFileData {
 	string encryption_key;
 	idx_t file_size_bytes = 0;
 	optional_idx footer_size;
+	DeleteFileFormat format = DeleteFileFormat::PARQUET;
 };
 
 enum class DuckLakeDataType {
@@ -408,6 +410,7 @@ struct DuckLakeFileListExtendedEntry {
 	optional_idx delete_file_begin_snapshot;
 	idx_t row_count;
 	idx_t delete_count = 0;
+	MappingIndex mapping_id;
 	DuckLakeDataType data_type = DuckLakeDataType::DATA_FILE;
 };
 
@@ -430,7 +433,7 @@ struct DuckLakeCompactionFileData : public DuckLakeCompactionBaseFileData {
 	optional_idx row_id_start;
 	MappingIndex mapping_id;
 	optional_idx partition_id;
-	vector<string> partition_values;
+	vector<Value> partition_values;
 };
 
 struct DuckLakeCompactionDeleteFileData : public DuckLakeCompactionBaseFileData {
@@ -444,7 +447,9 @@ struct DuckLakeCompactionFileEntry {
 	vector<DuckLakeCompactionDeleteFileData> delete_files;
 	optional_idx max_partial_file_snapshot;
 	idx_t schema_version;
-	//! Whether this file has inlined deletions (stored in metadata database rather than delete files)
+	//! Inlined file deletions stored in the metadata database rather than delete files.
+	set<idx_t> inlined_file_deletions;
+	//! Whether this file has any inlined deletions (cheap flag; set for all compaction types).
 	bool has_inlined_deletions = false;
 };
 
@@ -466,6 +471,7 @@ struct DuckLakeCompactedFileInfo {
 	string path;
 	DataFileIndex source_id;
 	DataFileIndex new_id;
+	optional_idx rewrite_snapshot;
 	//! Info on delete files, in case the compaction is a delete-rewrite
 	string delete_file_path;
 	DataFileIndex delete_file_id;

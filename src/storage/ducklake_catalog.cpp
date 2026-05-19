@@ -26,11 +26,42 @@
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/function/table_macro_function.hpp"
 #include "storage/ducklake_macro_entry.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/common/types/uuid.hpp"
+#include "common/ducklake_util.hpp"
 
 namespace duckdb {
 
+optional_idx DuckLakeStatsCacheEntry::GetEstimatedCacheMemory() const {
+	idx_t estimate = sizeof(DuckLakeStats);
+	for (auto &table_entry : stats.table_stats) {
+		estimate += sizeof(DuckLakeTableStats);
+		estimate += table_entry.second->column_stats.size() * ESTIMATED_BYTES_PER_COLUMN_STATS;
+	}
+	return estimate;
+}
+
+optional_idx DuckLakeSchemaCacheEntry::GetEstimatedCacheMemory() const {
+	idx_t estimate = sizeof(DuckLakeCatalogSet);
+	estimate += catalog_set.TotalEntryCount() * ESTIMATED_BYTES_PER_ENTRY;
+	return estimate;
+}
+
+void DuckLakeSchemaPinState::QueryEnd(ClientContext &context) {
+	lock_guard<mutex> guard(lock);
+	pins.clear();
+}
+
+void DuckLakeSchemaPinState::Pin(shared_ptr<DuckLakeSchemaCacheEntry> entry) {
+	D_ASSERT(entry);
+	lock_guard<mutex> guard(lock);
+	auto *raw = entry.get();
+	pins.emplace(raw, std::move(entry));
+}
+
 DuckLakeCatalog::DuckLakeCatalog(AttachedDatabase &db_p, DuckLakeOptions options_p)
-    : Catalog(db_p), options(std::move(options_p)), last_uncommitted_catalog_version(TRANSACTION_ID_START) {
+    : Catalog(db_p), options(std::move(options_p)), last_uncommitted_catalog_version(TRANSACTION_ID_START),
+      instance_id(UUID::ToString(UUID::GenerateRandomUUID())) {
 	// figure out the metadata server type
 	auto entry = options.metadata_parameters.find("type");
 	if (entry != options.metadata_parameters.end()) {
@@ -61,13 +92,10 @@ void DuckLakeCatalog::FinalizeLoad(optional_ptr<ClientContext> context) {
 		con->BeginTransaction();
 		context = con->context.get();
 	}
-	// If data_inlining_row_limit wasn't explicitly set via ATTACH options,
-	// use the global DuckDB setting as the default
-	if (options.config_options.find("data_inlining_row_limit") == options.config_options.end()) {
+	if (options.config_options.find("write_deletion_vectors") == options.config_options.end()) {
 		Value setting_val;
-		if (context->TryGetCurrentSetting("ducklake_default_data_inlining_row_limit", setting_val)) {
-			auto limit = setting_val.GetValue<idx_t>();
-			options.config_options["data_inlining_row_limit"] = to_string(limit);
+		if (context->TryGetCurrentSetting("ducklake_write_deletion_vectors", setting_val)) {
+			options.config_options["write_deletion_vectors"] = setting_val.GetValue<bool>() ? "true" : "false";
 		}
 	}
 	DuckLakeInitializer initializer(*context, *this, options);
@@ -107,7 +135,7 @@ optional_ptr<CatalogEntry> DuckLakeCatalog::CreateSchema(CatalogTransaction tran
 			return nullptr;
 		}
 		if (info.on_conflict == OnCreateConflict::ERROR_ON_CONFLICT) {
-			return nullptr;
+			throw CatalogException::EntryAlreadyExists(CatalogType::SCHEMA_ENTRY, info.schema);
 		}
 		// drop the existing entry
 		DropInfo drop_info;
@@ -185,18 +213,43 @@ idx_t DuckLakeCatalog::GetBeginSnapshotForTable(TableIndex table_id, DuckLakeTra
 	return metadata_manager.GetBeginSnapshotForTable(table_id);
 }
 
-DuckLakeCatalogSet &DuckLakeCatalog::GetSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot) {
-	lock_guard<mutex> guard(schemas_lock);
-	auto entry = schemas.find(snapshot.schema_version);
-	if (entry != schemas.end()) {
-		// this schema version is already cached
-		return *entry->second;
+idx_t DuckLakeCatalog::GetBeginSnapshotForSchemaVersion(TableIndex table_id, idx_t schema_version,
+                                                        DuckLakeTransaction &transaction) {
+	auto &metadata_manager = transaction.GetMetadataManager();
+	return metadata_manager.GetBeginSnapshotForSchemaVersion(table_id, schema_version);
+}
+
+shared_ptr<DuckLakeSchemaCacheEntry> DuckLakeCatalog::GetSchemaCacheEntry(DuckLakeTransaction &transaction,
+                                                                          DuckLakeSnapshot snapshot) {
+	auto &cache = GetObjectCacheInstance();
+	auto key = SchemaCacheKey(snapshot.schema_version);
+	auto cached = cache.Get<DuckLakeSchemaCacheEntry>(key);
+	if (cached) {
+		return cached;
 	}
-	// load the schema version from the metadata manager
 	auto schema = LoadSchemaForSnapshot(transaction, snapshot);
-	auto &result = *schema;
-	schemas.insert(make_pair(snapshot.schema_version, std::move(schema)));
-	return result;
+	auto entry = make_shared_ptr<DuckLakeSchemaCacheEntry>(std::move(schema));
+	cache.Put(std::move(key), entry);
+	return entry;
+}
+
+DuckLakeCatalogSet &DuckLakeCatalog::GetSchemaForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot) {
+	auto entry = GetSchemaCacheEntry(transaction, snapshot);
+	PinSchemaForQuery(transaction, entry);
+	return entry->catalog_set;
+}
+
+void DuckLakeCatalog::PinSchemaForQuery(DuckLakeTransaction &transaction, shared_ptr<DuckLakeSchemaCacheEntry> entry) {
+	if (!entry) {
+		return;
+	}
+	auto context_ref = transaction.context.lock();
+	if (!context_ref) {
+		return;
+	}
+	auto &registered = *context_ref->registered_state;
+	auto pin_state = registered.GetOrCreate<DuckLakeSchemaPinState>(SchemaPinStateKey());
+	pin_state->Pin(std::move(entry));
 }
 
 static unique_ptr<DuckLakeFieldId> TransformColumnType(DuckLakeColumnInfo &col) {
@@ -453,6 +506,21 @@ unique_ptr<DuckLakeCatalogSet> DuckLakeCatalog::LoadSchemaForSnapshot(DuckLakeTr
 				partition_field.transform.type = DuckLakeTransformType::HOUR;
 			} else if (field.transform == "identity") {
 				partition_field.transform.type = DuckLakeTransformType::IDENTITY;
+			} else if (StringUtil::StartsWith(field.transform, "bucket(")) {
+				partition_field.transform.type = DuckLakeTransformType::BUCKET;
+
+				StringUtil::Trim(field.transform);
+				if (!StringUtil::EndsWith(field.transform, ")")) {
+					throw InvalidInputException("Invalid bucket partition transform: %s", field.transform);
+				}
+
+				// "bucket(X)" -> remove prefix and suffix
+				auto inner = field.transform.substr(7, field.transform.size() - 8); // All but ')' (last character)
+				idx_t bucket_count;
+				if (!TryCast::Operation<string_t, idx_t>(string_t(inner), bucket_count) || bucket_count == 0) {
+					throw InvalidInputException("Invalid bucket partition transform: %s", field.transform);
+				}
+				partition_field.transform.bucket_count = bucket_count;
 			} else {
 				throw InvalidInputException("Unsupported partition transform %s", field.transform);
 			}
@@ -487,19 +555,19 @@ unique_ptr<DuckLakeCatalogSet> DuckLakeCatalog::LoadSchemaForSnapshot(DuckLakeTr
 	return schema_set;
 }
 
-DuckLakeStats &DuckLakeCatalog::GetStatsForSnapshot(DuckLakeTransaction &transaction, DuckLakeSnapshot snapshot) {
-	auto &schema = GetSchemaForSnapshot(transaction, snapshot);
-	lock_guard<mutex> guard(schemas_lock);
-	auto entry = stats.find(snapshot.next_file_id);
-	if (entry != stats.end()) {
-		// this stat is already cached
-		return *entry->second;
+shared_ptr<DuckLakeStatsCacheEntry> DuckLakeCatalog::GetStatsForSnapshot(DuckLakeTransaction &transaction,
+                                                                         DuckLakeSnapshot snapshot) {
+	auto &cache = GetObjectCacheInstance();
+	auto key = StatsCacheKey(snapshot.next_file_id);
+	auto cached = cache.Get<DuckLakeStatsCacheEntry>(key);
+	if (cached) {
+		return cached;
 	}
-	// load the stats from the metadata manager
-	auto table_stats = LoadStatsForSnapshot(transaction, snapshot, schema);
-	auto &result = *table_stats;
-	stats.insert(make_pair(snapshot.next_file_id, std::move(table_stats)));
-	return result;
+	auto schema_entry = GetSchemaCacheEntry(transaction, snapshot);
+	auto table_stats = LoadStatsForSnapshot(transaction, snapshot, schema_entry->catalog_set);
+	auto entry = make_shared_ptr<DuckLakeStatsCacheEntry>(std::move(table_stats));
+	cache.Put(std::move(key), entry);
+	return entry;
 }
 
 static unique_ptr<DuckLakeNameMap> ConvertNameMap(DuckLakeColumnMappingInfo column_mapping) {
@@ -555,7 +623,7 @@ void DuckLakeCatalog::LoadNameMaps(DuckLakeTransaction &transaction) {
 
 optional_ptr<const DuckLakeNameMap> DuckLakeCatalog::TryGetMappingById(DuckLakeTransaction &transaction,
                                                                        MappingIndex mapping_id) {
-	lock_guard<mutex> guard(schemas_lock);
+	lock_guard<mutex> guard(name_maps_lock);
 	auto entry = name_maps.name_maps.find(mapping_id);
 	if (entry != name_maps.name_maps.end()) {
 		return entry->second.get();
@@ -572,7 +640,7 @@ optional_ptr<const DuckLakeNameMap> DuckLakeCatalog::TryGetMappingById(DuckLakeT
 
 MappingIndex DuckLakeCatalog::TryGetCompatibleNameMap(DuckLakeTransaction &transaction,
                                                       const DuckLakeNameMap &name_map) {
-	lock_guard<mutex> guard(schemas_lock);
+	lock_guard<mutex> guard(name_maps_lock);
 	LoadNameMaps(transaction);
 	return name_maps.TryGetCompatibleNameMap(name_map);
 }
@@ -636,18 +704,18 @@ unique_ptr<DuckLakeStats> DuckLakeCatalog::LoadStatsForSnapshot(DuckLakeTransact
 	return ConstructStatsMap(global_stats, schema);
 }
 
-optional_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransaction &transaction, TableIndex table_id) {
+shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransaction &transaction, TableIndex table_id) {
 	return GetTableStats(transaction, transaction.GetSnapshot(), table_id);
 }
 
-optional_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransaction &transaction,
-                                                                DuckLakeSnapshot snapshot, TableIndex table_id) {
-	auto &lake_stats = GetStatsForSnapshot(transaction, snapshot);
-	auto entry = lake_stats.table_stats.find(table_id);
-	if (entry == lake_stats.table_stats.end()) {
+shared_ptr<DuckLakeTableStats> DuckLakeCatalog::GetTableStats(DuckLakeTransaction &transaction,
+                                                              DuckLakeSnapshot snapshot, TableIndex table_id) {
+	auto stats_entry = GetStatsForSnapshot(transaction, snapshot);
+	auto it = stats_entry->stats.table_stats.find(table_id);
+	if (it == stats_entry->stats.table_stats.end()) {
 		return nullptr;
 	}
-	return entry->second.get();
+	return shared_ptr<DuckLakeTableStats>(std::move(stats_entry), it->second.get());
 }
 
 optional_ptr<SchemaCatalogEntry> DuckLakeCatalog::LookupSchema(CatalogTransaction transaction,
@@ -819,11 +887,82 @@ idx_t DuckLakeCatalog::DataInliningRowLimit(SchemaIndex schema_index, TableIndex
 	return GetConfigOption<idx_t>("data_inlining_row_limit", schema_index, table_index, 10);
 }
 
+idx_t DuckLakeCatalog::DataInliningRowLimit(ClientContext &context, SchemaIndex schema_index,
+                                            TableIndex table_index) const {
+	string value_str;
+	if (TryGetConfigOption("data_inlining_row_limit", value_str, schema_index, table_index)) {
+		return Value(value_str).GetValue<idx_t>();
+	}
+	// No explicit catalog/schema/table option set, we read the global DuckDB setting
+	Value setting_val;
+	if (context.TryGetCurrentSetting("ducklake_default_data_inlining_row_limit", setting_val)) {
+		return setting_val.GetValue<idx_t>();
+	}
+	return 10;
+}
+
+idx_t DuckLakeCatalog::GetInliningLimit(ClientContext &context, DuckLakeTableEntry &table) {
+	auto &schema = table.ParentSchema().Cast<DuckLakeSchemaEntry>();
+	idx_t limit = DataInliningRowLimit(context, schema.GetSchemaId(), table.GetTableId());
+	if (limit == 0) {
+		return 0;
+	}
+	auto &transaction = DuckLakeTransaction::Get(context, *this);
+	auto &metadata_manager = transaction.GetMetadataManager();
+	if (!metadata_manager.CanInlineColumns(table.GetColumns())) {
+		return 0;
+	}
+	return limit;
+}
+
 unique_ptr<LogicalOperator> DuckLakeCatalog::BindAlterAddIndex(Binder &binder, TableCatalogEntry &table_entry,
                                                                unique_ptr<LogicalOperator> plan,
                                                                unique_ptr<CreateIndexInfo> create_info,
                                                                unique_ptr<AlterTableInfo> alter_info) {
 	throw NotImplementedException("Adding indexes or constraints is not supported in DuckLake");
+}
+
+InlinedDeletionCacheResult DuckLakeCatalog::CheckInlinedDeletionTableCache(TableIndex table_id,
+                                                                           DuckLakeSnapshot snapshot) {
+	lock_guard<mutex> guard(inlined_deletion_cache_lock);
+	if (inlined_deletion_exists.find(table_id.index) != inlined_deletion_exists.end()) {
+		return InlinedDeletionCacheResult::EXISTS;
+	}
+	auto it = inlined_deletion_not_exists.find(table_id.index);
+	if (it != inlined_deletion_not_exists.end() && snapshot.snapshot_id <= it->second) {
+		return InlinedDeletionCacheResult::DOES_NOT_EXIST;
+	}
+	return InlinedDeletionCacheResult::UNKNOWN;
+}
+
+void DuckLakeCatalog::CacheInlinedDeletionTableResult(TableIndex table_id, DuckLakeSnapshot snapshot, bool exists) {
+	lock_guard<mutex> guard(inlined_deletion_cache_lock);
+	if (exists) {
+		inlined_deletion_exists.insert(table_id.index);
+		inlined_deletion_not_exists.erase(table_id.index);
+	} else {
+		inlined_deletion_not_exists[table_id.index] = snapshot.snapshot_id;
+	}
+}
+
+string DuckLakeCatalog::StatsCacheKey(idx_t next_file_id) const {
+	return StringUtil::Format("ducklake:%s:%s:%s:stats:%llu", GetName(), MetadataPath(), instance_id, next_file_id);
+}
+
+string DuckLakeCatalog::SchemaCacheKey(idx_t schema_version) const {
+	return StringUtil::Format("ducklake:%s:%s:%s:schema:%llu", GetName(), MetadataPath(), instance_id, schema_version);
+}
+
+void DuckLakeCatalog::InvalidateSchemaCache(idx_t schema_version) {
+	GetObjectCacheInstance().Delete(SchemaCacheKey(schema_version));
+}
+
+string DuckLakeCatalog::SchemaPinStateKey() const {
+	return StringUtil::Format("ducklake_schema_pin:%s:%s:%s", GetName(), MetadataPath(), instance_id);
+}
+
+ObjectCache &DuckLakeCatalog::GetObjectCacheInstance() {
+	return GetDatabase().GetObjectCache();
 }
 
 } // namespace duckdb

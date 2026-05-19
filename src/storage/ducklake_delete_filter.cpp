@@ -1,9 +1,13 @@
 #include "storage/ducklake_delete_filter.hpp"
+#include "storage/ducklake_deletion_vector.hpp"
 #include "common/parquet_file_scanner.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/table_filter.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
+#include "duckdb/common/projection_index.hpp"
 #include "duckdb/common/multi_file/multi_file_list.hpp"
 #include "duckdb/common/multi_file/multi_file_reader.hpp"
+#include "duckdb/common/string_util.hpp"
 
 namespace duckdb {
 
@@ -107,9 +111,36 @@ idx_t DuckLakeDeleteFilter::Filter(row_t start_row_index, idx_t count, Selection
 	return delete_data->Filter(start_row_index, count, result_sel, snapshot_filter);
 }
 
+DeleteFileScanResult DuckLakeDeleteFilter::ScanDeletionVectorFile(ClientContext &context,
+                                                                  const DuckLakeFileData &delete_file) {
+	auto &fs = FileSystem::GetFileSystem(context);
+	auto file_handle = fs.OpenFile(delete_file.path, FileOpenFlags::FILE_FLAGS_READ);
+	auto file_size = file_handle->GetFileSize();
+
+	auto buffer = make_unsafe_uniq_array<data_t>(file_size);
+	file_handle->Read(buffer.get(), file_size);
+
+	auto dv_data = DuckLakeDeletionVectorData::FromBlob(buffer.get(), file_size);
+
+	DeleteFileScanResult result;
+	result.has_embedded_snapshots = false;
+
+	set<idx_t> deleted_set;
+	dv_data->ToSet(deleted_set);
+	for (auto &pos : deleted_set) {
+		result.deleted_rows.push_back(pos);
+	}
+	return result;
+}
+
 DeleteFileScanResult DuckLakeDeleteFilter::ScanDeleteFile(ClientContext &context, const DuckLakeFileData &delete_file,
                                                           optional_idx snapshot_filter_min,
                                                           optional_idx snapshot_filter_max) {
+	// Check if this is a puffin deletion vector file
+	if (delete_file.format == DeleteFileFormat::PUFFIN) {
+		return ScanDeletionVectorFile(context, delete_file);
+	}
+
 	// Set up custom MultiFileReader to avoid HEAD requests
 	auto function_info = make_shared_ptr<DeleteFileFunctionInfo>();
 	function_info->file_data = delete_file;
@@ -147,7 +178,7 @@ DeleteFileScanResult DuckLakeDeleteFilter::ScanDeleteFile(ClientContext &context
 	// Create snapshot filters if we have a snapshot column and filter range is specified
 	if (has_snapshot_id && (snapshot_filter_min.IsValid() || snapshot_filter_max.IsValid())) {
 		auto filters = make_uniq<TableFilterSet>();
-		ColumnIndex snapshot_col_idx(2); // snapshot_id is column 2
+		ProjectionIndex snapshot_col_idx(2); // snapshot_id is column 2
 
 		if (snapshot_filter_min.IsValid()) {
 			auto min_constant = Value::BIGINT(NumericCast<int64_t>(snapshot_filter_min.GetIndex()));
@@ -216,13 +247,44 @@ void DuckLakeDeleteFilter::Initialize(ClientContext &context, const DuckLakeFile
 
 void DuckLakeDeleteFilter::Initialize(const DuckLakeInlinedDataDeletes &inlined_deletes) {
 	D_ASSERT(std::is_sorted(delete_data->deleted_rows.begin(), delete_data->deleted_rows.end()));
-	auto mid_idx = delete_data->deleted_rows.size();
-	for (auto &idx : inlined_deletes.rows) {
-		delete_data->deleted_rows.push_back(idx);
+
+	// Fast path: existing delete data has no per-row snapshot tracking.
+	if (delete_data->snapshot_ids.empty()) {
+		int mid_idx = delete_data->deleted_rows.size();
+		for (auto &idx : inlined_deletes.rows) {
+			delete_data->deleted_rows.push_back(idx);
+		}
+		std::inplace_merge(delete_data->deleted_rows.begin(), delete_data->deleted_rows.begin() + mid_idx,
+		                   delete_data->deleted_rows.end());
+		return;
 	}
-	delete_data->snapshot_ids.clear();
-	std::inplace_merge(delete_data->deleted_rows.begin(), delete_data->deleted_rows.begin() + mid_idx,
-	                   delete_data->deleted_rows.end());
+
+	// Merge existing deletes with inlined deletes.
+	const idx_t merged_size = delete_data->deleted_rows.size() + inlined_deletes.rows.size();
+	vector<idx_t> merged_rows;
+	vector<idx_t> merged_snapshot_ids;
+	merged_rows.reserve(merged_size);
+	merged_snapshot_ids.reserve(merged_size);
+
+	auto lhs_row_it = delete_data->deleted_rows.begin();
+	auto lhs_snapshot_it = delete_data->snapshot_ids.begin();
+	auto rhs_row_it = inlined_deletes.rows.begin();
+	while (lhs_row_it != delete_data->deleted_rows.end() || rhs_row_it != inlined_deletes.rows.end()) {
+		if (rhs_row_it == inlined_deletes.rows.end() ||
+		    (lhs_row_it != delete_data->deleted_rows.end() && *lhs_row_it < *rhs_row_it)) {
+			merged_rows.push_back(*lhs_row_it);
+			merged_snapshot_ids.push_back(*lhs_snapshot_it);
+			lhs_row_it++;
+			lhs_snapshot_it++;
+		} else {
+			merged_rows.push_back(*rhs_row_it);
+			merged_snapshot_ids.push_back(0);
+			rhs_row_it++;
+		}
+	}
+
+	delete_data->deleted_rows = std::move(merged_rows);
+	delete_data->snapshot_ids = std::move(merged_snapshot_ids);
 }
 
 unordered_map<idx_t, idx_t> DuckLakeDeleteFilter::ScanDataFileRowIds(ClientContext &context,

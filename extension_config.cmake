@@ -11,11 +11,24 @@ if(NOT DEFINED ENV{DISABLE_EXTENSIONS_FOR_TEST})
     duckdb_extension_load(tpch)
 endif()
 
-set(EXTENSION_CONFIG_BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.github/config/extensions/")
+set(EXTENSION_CONFIG_BASE_DIR "${CMAKE_CURRENT_LIST_DIR}/.github/config/extensions/")
 if($ENV{ENABLE_SQLITE_SCANNER})
     include("${EXTENSION_CONFIG_BASE_DIR}/sqlite_scanner.cmake")
 endif()
 
 if($ENV{ENABLE_POSTGRES_SCANNER})
     include("${EXTENSION_CONFIG_BASE_DIR}/postgres_scanner.cmake")
+endif()
+
+if($ENV{ENABLE_QUACK})
+    include_directories(
+            ${CMAKE_CURRENT_LIST_DIR}/duckdb/third_party/httplib
+            ${CMAKE_CURRENT_LIST_DIR}/duckdb/extension/autocomplete/include
+    )
+    duckdb_extension_load(quack
+            LOAD_TESTS
+            GIT_URL https://github.com/duckdb/duckdb-quack.git
+            GIT_TAG be9c9bb5bd703f5e6d7e08a47de89eeb4aa51a1b
+            SUBMODULES "extension-ci-tools"
+    )
 endif()

@@ -1,13 +1,12 @@
 #include "common/ducklake_util.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "storage/ducklake_metadata_manager.hpp"
-#include "storage/ducklake_metadata_info.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/planner/filter/dynamic_filter.hpp"
 #include "duckdb/function/scalar/variant_utils.hpp"
-#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 
 #include <cmath>
 
@@ -144,10 +143,14 @@ string ToSQLString(DuckLakeMetadataManager &metadata_manager, const Value &value
 	case LogicalTypeId::TIMESTAMP_NS:
 	case LogicalTypeId::BLOB:
 	case LogicalTypeId::GEOMETRY:
-		return "'" + value.ToString() + "'::" + value_type;
+		// ANSI CAST(value AS type) instead of the PostgreSQL-flavored
+		// `'value'::type` operator: SQLite's parser rejects `::` outright,
+		// which breaks SQLite-backed metadata backends that ship these
+		// inlined-INSERT batches directly to SQLite.
+		return StringUtil::Format("CAST('%s' AS %s)", value.ToString(), value_type);
 	case LogicalTypeId::INTERVAL: {
 		auto interval = IntervalValue::Get(value);
-		return StringUtil::Format("'%d months %d days %lld microseconds'::%s", interval.months, interval.days,
+		return StringUtil::Format("CAST('%d months %d days %lld microseconds' AS %s)", interval.months, interval.days,
 		                          interval.micros, value_type);
 	}
 	case LogicalTypeId::VARCHAR:
@@ -191,14 +194,14 @@ string ToSQLString(DuckLakeMetadataManager &metadata_manager, const Value &value
 	case LogicalTypeId::FLOAT: {
 		float fval = FloatValue::Get(value);
 		if (!Value::FloatIsFinite(fval) || (fval == 0.0f && std::signbit(fval))) {
-			return "'" + value.ToString() + "'::" + value_type;
+			return StringUtil::Format("CAST('%s' AS %s)", value.ToString(), value_type);
 		}
 		return value.ToString();
 	}
 	case LogicalTypeId::DOUBLE: {
 		double val = DoubleValue::Get(value);
 		if (!Value::DoubleIsFinite(val) || (val == 0.0 && std::signbit(val))) {
-			return "'" + value.ToString() + "'::" + value_type;
+			return StringUtil::Format("CAST('%s' AS %s)", value.ToString(), value_type);
 		}
 		return value.ToString();
 	}
@@ -302,6 +305,15 @@ string DuckLakeUtil::ValueToSQL(DuckLakeMetadataManager &metadata_manager, Clien
 	return StringUtil::Format("%s", SQLString(result));
 }
 
+void DuckLakeUtil::EnsureDirectoryExists(FileSystem &fs, const string &data_path) {
+	if (!fs.IsRemoteFile(data_path)) {
+		try {
+			fs.CreateDirectoriesRecursive(data_path);
+		} catch (...) {
+		}
+	}
+}
+
 string DuckLakeUtil::JoinPath(FileSystem &fs, const string &a, const string &b) {
 	auto sep = fs.PathSeparator(a);
 	if (StringUtil::EndsWith(a, sep)) {
@@ -328,25 +340,64 @@ DynamicFilter *DuckLakeUtil::GetOptionalDynamicFilter(const TableFilter &filter)
 
 bool DuckLakeUtil::IsInlinedSystemColumn(const string &name) {
 	return StringUtil::CIEquals(name, "row_id") || StringUtil::CIEquals(name, "begin_snapshot") ||
-	       StringUtil::CIEquals(name, "end_snapshot");
+	       StringUtil::CIEquals(name, "end_snapshot") || StringUtil::CIEquals(name, "_ducklake_internal_snapshot_id") ||
+	       StringUtil::CIEquals(name, "_ducklake_internal_row_id");
 }
 
-bool DuckLakeUtil::HasInlinedSystemColumnConflict(const ColumnList &columns) {
-	for (auto &col : columns.Logical()) {
-		if (IsInlinedSystemColumn(col.Name())) {
-			return true;
-		}
+string DuckLakeUtil::ReplaceSkippingQuotes(const string &sql, const string &from, const string &to) {
+	if (from.empty()) {
+		return sql;
 	}
-	return false;
-}
 
-bool DuckLakeUtil::HasInlinedSystemColumnConflict(const vector<DuckLakeColumnInfo> &columns) {
-	for (auto &col : columns) {
-		if (IsInlinedSystemColumn(col.name)) {
-			return true;
+	auto tokens = Parser::Tokenize(sql);
+
+	// Collect quoted ranges (string constants and double-quoted identifiers) where replacement doesn't happen
+	vector<pair<idx_t, idx_t>> no_replace_ranges;
+	for (idx_t i = 0; i < tokens.size(); i++) {
+		bool is_quoted = tokens[i].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_STRING_CONSTANT;
+		if (!is_quoted && tokens[i].type == SimplifiedTokenType::SIMPLIFIED_TOKEN_IDENTIFIER &&
+		    tokens[i].start < sql.size() && sql[tokens[i].start] == '"') {
+			is_quoted = true;
+		}
+		if (is_quoted) {
+			const idx_t start = tokens[i].start;
+			const idx_t end = (i + 1 < tokens.size()) ? tokens[i + 1].start : sql.size();
+			no_replace_ranges.push_back({start, end});
 		}
 	}
-	return false;
+
+	string result;
+	result.reserve(sql.size());
+	idx_t pos = 0;
+	idx_t range_idx = 0;
+
+	while (pos < sql.size()) {
+		while (range_idx < no_replace_ranges.size() && pos >= no_replace_ranges[range_idx].second) {
+			range_idx++;
+		}
+
+		// If inside a quoted range, copy verbatim to its end
+		if (range_idx < no_replace_ranges.size() && pos >= no_replace_ranges[range_idx].first) {
+			idx_t end = no_replace_ranges[range_idx].second;
+			result += sql.substr(pos, end - pos);
+			pos = end;
+			range_idx++;
+			continue;
+		}
+
+		// If not inside a quoted range, check for a match of `from`
+		if (sql.compare(pos, from.size(), from) == 0) {
+			result += to;
+			pos += from.size();
+			continue;
+		}
+
+		// Otherwise, just copy the character at the current position
+		result += sql[pos];
+		pos++;
+	}
+
+	return result;
 }
 
 } // namespace duckdb

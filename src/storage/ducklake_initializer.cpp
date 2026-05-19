@@ -56,9 +56,11 @@ string DuckLakeInitializer::GetAttachOptions() {
 
 void DuckLakeInitializer::Initialize() {
 	auto &transaction = DuckLakeTransaction::Get(context, catalog);
+	auto &metadata_manager = transaction.GetMetadataManager();
 	// attach the metadata database
-	auto result =
-	    transaction.Query("ATTACH {METADATA_PATH} AS {METADATA_CATALOG_NAME_IDENTIFIER}" + GetAttachOptions());
+	const string attach_query =
+	    "ATTACH OR REPLACE {METADATA_PATH} AS {METADATA_CATALOG_NAME_IDENTIFIER}" + GetAttachOptions();
+	auto result = metadata_manager.AttachMetadata(attach_query);
 	if (result->HasError()) {
 		auto &error_obj = result->GetErrorObject();
 		error_obj.Throw("Failed to attach DuckLake MetaData \"" + catalog.MetadataDatabaseName() + "\" at path + \"" +
@@ -74,25 +76,20 @@ void DuckLakeInitializer::Initialize() {
 	}
 	// after the metadata database is attached initialize the ducklake
 	// check if we are loading an existing DuckLake or creating a new one
-	// FIXME: verify that all tables are in the correct format instead
-	result = transaction.Query(
-	    "SELECT COUNT(*) FROM duckdb_tables() WHERE database_name={METADATA_CATALOG_NAME_LITERAL} AND "
-	    "schema_name={METADATA_SCHEMA_NAME_LITERAL} AND table_name LIKE 'ducklake_%'");
-	if (result->HasError()) {
-		auto &error_obj = result->GetErrorObject();
-		error_obj.Throw("Failed to load DuckLake table data");
-	}
-	auto count = result->Fetch()->GetValue(0, 0).GetValue<idx_t>();
-	if (count == 0) {
+	// directly query a known ducklake metadata table to avoid scanning all attached catalogs via duckdb_tables()
+	// this prevents a corrupted ducklake catalog from blocking initialization of unrelated ducklake databases
+	// FIXME: verify that all ducklake tables are in the correct format
+	if (transaction.GetMetadataManager().MetadataExists()) {
+		LoadExistingDuckLake(transaction);
+	} else {
 		if (!options.create_if_not_exists) {
 			throw InvalidInputException("Existing DuckLake at metadata catalog \"%s\" does not exist - and creating a "
 			                            "new DuckLake is explicitly disabled",
 			                            options.metadata_path);
 		}
 		InitializeNewDuckLake(transaction, has_explicit_schema);
-	} else {
-		LoadExistingDuckLake(transaction);
 	}
+	metadata_manager.ClearCache();
 	if (options.at_clause) {
 		// if the user specified a snapshot try to load it to trigger an error if it does not exist
 		transaction.GetSnapshot();
@@ -112,10 +109,12 @@ void DuckLakeInitializer::InitializeDataPath() {
 
 	auto &fs = FileSystem::GetFileSystem(context);
 	auto separator = fs.PathSeparator(data_path);
-	// ensure the paths we store always end in a path separator
-	if (!StringUtil::EndsWith(data_path, separator)) {
-		data_path += separator;
+	// pop trailing path separators
+	while (!data_path.empty() && (data_path.back() == '/' || data_path.back() == '\\')) {
+		data_path.pop_back();
 	}
+	// ensure the paths we store always end in a path separator
+	data_path += separator;
 	catalog.Separator() = separator;
 }
 
@@ -147,11 +146,11 @@ void DuckLakeInitializer::LoadExistingDuckLake(DuckLakeTransaction &transaction)
 	for (auto &tag : metadata.tags) {
 		if (tag.key == "version") {
 			string version = tag.value;
-			if (version != "0.4" && !options.automatic_migration) {
+			if (version != "1.0" && !options.automatic_migration) {
 				// Throw when Loading the DuckLake if a Migration is required and automatic_migration option is false
 				throw InvalidInputException(
 				    "DuckLake catalog version mismatch: catalog version is %s, but the extension requires version "
-				    "0.4. To automatically migrate, set AUTOMATIC_MIGRATION to TRUE when attaching.",
+				    "1.0. To automatically migrate, set AUTOMATIC_MIGRATION to TRUE when attaching.",
 				    version);
 			}
 			if (version == "0.1") {
@@ -174,9 +173,13 @@ void DuckLakeInitializer::LoadExistingDuckLake(DuckLakeTransaction &transaction)
 				metadata_manager.MigrateV03(true);
 				version = "0.4";
 			}
-			if (version != "0.4") {
+			if (version == "0.4") {
+				metadata_manager.MigrateV04();
+				version = "1.0";
+			}
+			if (version != "1.0") {
 				throw NotImplementedException(
-				    "Only DuckLake versions 0.1, 0.2, 0.3-dev1, 0.3, 0.4-dev1, 0.4 are supported");
+				    "Only DuckLake versions 0.1, 0.2, 0.3-dev1, 0.3, 0.4-dev1, 0.4, 1.0 are supported");
 			}
 		}
 		if (tag.key == "data_path") {

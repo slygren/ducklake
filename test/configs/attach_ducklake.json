@@ -39,7 +39,8 @@
     "Changing Secret Manager settings after the secret manager is used is not allowed!",
     "Unsupported type \"TIME_NS\" in Parquet writer",
     "DuckLakeScan not implemented",
-    "Unsupported ALTER TABLE"
+    "Unsupported ALTER TABLE",
+    "reserved by DuckLake"
   ],
   "skip_tests": [
     {
@@ -136,13 +137,15 @@
         "test/optimizer/pushdown/filter_cannot_pushdown.test",
         "test/optimizer/pushdown/filters_on_limit_optimizer.test",
         "test/sql/explain/test_explain_table_scan.test",
-        "test/sql/types/struct/struct_projection_pushdown_in_storage.test"
+        "test/sql/types/struct/struct_projection_pushdown_in_storage.test",
+        "test/optimizer/pushdown/join_filter_pushdown_cast.test"
       ]
     },
     {
       "reason": "Profiling",
       "paths": [
-        "test/sql/pragma/profiling/test_custom_profiling_rows_scanned.test"
+        "test/sql/pragma/profiling/test_custom_profiling_rows_scanned.test",
+        "test/sql/pragma/profiling/test_custom_profiling_row_group_metrics_local_storage.test"
       ]
     },
     {
@@ -171,8 +174,9 @@
         "test/sql/update/test_update_same_value.test",
         "test/sql/delete/cleanup_delete_on_conflict.test",
         "test/sql/alter/add_col/test_add_col_transactions.test",
-        "test/sql/alter/drop_col/test_drop_col_transactions.test"
-
+        "test/sql/alter/drop_col/test_drop_col_transactions.test",
+        "test/sql/transactions/transaction_insert_mixed_deletes.test",
+        "test/sql/transactions/transaction_insert_delete_chunks.test"
       ]
     },
     {
@@ -251,7 +255,8 @@
       "reason": "Secret Manager Instantiation",
       "paths": [
         "test/sql/secrets/create_secret_hffs_autoload.test",
-        "test/sql/secrets/create_secret_persistence_no_client_context.test"
+        "test/sql/secrets/create_secret_persistence_no_client_context.test",
+        "test/sql/settings/test_external_access_metadata.test"
       ]
     },
     {
@@ -636,8 +641,14 @@
             "test/sql/types/geo/geometry_crs.test",
             "test/sql/types/geo/geometry_shred.test"
         ]
-    }
-    ,
+    },
+    {
+      "reason": "Multiple require storage sections create same-named tables, causing conflicts in DuckLake",
+      "paths": [
+        "test/sql/pivot/pivot_star.test",
+        "test/sql/types/geo/geometry_update.test"
+      ]
+    },
     {
       "reason": "FIXME: Variant Bugs?",
       "paths": [

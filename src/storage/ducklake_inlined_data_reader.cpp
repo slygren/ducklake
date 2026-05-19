@@ -70,7 +70,8 @@ bool DuckLakeInlinedDataReader::TryInitializeScan(ClientContext &context, Global
 			}
 			string projected_column = KeywordHelper::WriteOptionallyQuoted(columns[index].name);
 			auto &metadata_type = ducklake_catalog.MetadataType();
-			bool needs_cast = !metadata_type.empty() && metadata_type != "duckdb";
+			bool needs_cast = !metadata_type.empty() && metadata_type != "duckdb" && metadata_type != "quack" &&
+			                  metadata_type != "quack_scanner";
 			if (needs_cast) {
 				// If it's not a duckdb catalog, we add a cast.
 				if (columns[index].type.id() != LogicalTypeId::VARCHAR) {
@@ -224,18 +225,25 @@ AsyncResult DuckLakeInlinedDataReader::Scan(ClientContext &context, GlobalTableF
 				break;
 			}
 			case InlinedVirtualColumn::COLUMN_ROW_ID: {
-				// Generate ordinal data for row IDs
 				Vector ordinal_vector(LogicalType::BIGINT);
 				auto ordinal_data = FlatVector::GetData<int64_t>(ordinal_vector);
-				for (idx_t r = 0; r < scan_chunk.size(); r++) {
-					ordinal_data[r] = NumericCast<int64_t>(file_row_number + r);
+				if (data->HasPreservedRowIds()) {
+					// use preserved row_ids from update inlining
+					for (idx_t r = 0; r < scan_chunk.size(); r++) {
+						ordinal_data[r] = data->row_ids[file_row_number + r];
+					}
+				} else {
+					// use general ordinal row id
+					for (idx_t r = 0; r < scan_chunk.size(); r++) {
+						ordinal_data[r] = NumericCast<int64_t>(file_row_number + r);
+					}
 				}
 				if (TryEvaluateExpression(context, c, ordinal_vector, LogicalType::BIGINT, chunk.data[c])) {
 					continue;
 				}
 				auto row_id_data = FlatVector::GetData<int64_t>(chunk.data[c]);
 				for (idx_t r = 0; r < scan_chunk.size(); r++) {
-					row_id_data[r] = NumericCast<int64_t>(file_row_number + r);
+					row_id_data[r] = ordinal_data[r];
 				}
 				continue;
 			}
@@ -258,17 +266,17 @@ AsyncResult DuckLakeInlinedDataReader::Scan(ClientContext &context, GlobalTableF
 			approved_tuple_count = deletion_filter->Filter(file_row_number, approved_tuple_count, sel);
 		}
 		if (filters) {
-			for (auto &entry : filters->filters) {
-				if (entry.second->filter_type == TableFilterType::OPTIONAL_FILTER) {
+			for (auto &entry : *filters) {
+				if (entry.Filter().filter_type == TableFilterType::OPTIONAL_FILTER) {
 					continue;
 				}
-				auto column_id = entry.first;
+				auto column_id = entry.GetIndex().GetIndex();
 				auto &vec = chunk.data[column_id];
 
 				UnifiedVectorFormat vdata;
 				vec.ToUnifiedFormat(chunk.size(), vdata);
 
-				auto &filter = *entry.second;
+				auto &filter = entry.Filter();
 				auto filter_state = TableFilterState::Initialize(context, filter);
 
 				approved_tuple_count = ColumnSegment::FilterSelection(sel, vec, vdata, filter, *filter_state,

@@ -29,7 +29,14 @@
         "test/sql/migration/v01_partitioned.test",
         "test/sql/delete/delete_ignore_extra_columns.test",
         "test/sql/add_files/add_file_with_three_level_list.test",
-        "test/sql/migration/test_compaction.test"
+        "test/sql/migration/test_compaction.test",
+        "test/sql/remove_orphans/metadata_in_data_path.test"
+      ]
+    },
+    {
+      "reason": "Tests ObjectCache eviction under a tight memory_limit; S3 multipart upload part buffers (~80MB each) exceed the memory_limit required for the eviction scenario.",
+      "paths": [
+        "test/sql/insert/insert_wide_table_low_memory.test_slow"
       ]
     }
   ]
